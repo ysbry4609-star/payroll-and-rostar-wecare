@@ -359,6 +359,7 @@
       <button onclick="renameCurrentInstance()" title="تعديل اسم/ملاحظة هذه النسخة" style="margin-right:4px;padding:8px 10px;border-radius:8px;border:1.5px solid #dfe4ea;background:#fff;cursor:pointer;font-size:13px">✎</button>
       <button onclick="exportFullBackup()" title="تنزيل كل بيانات البرنامج في ملف واحد، عشان تنقلها لجهاز أو نسخة تانية" style="margin-right:8px;padding:8px 10px;border-radius:8px;border:1.5px solid #dfe4ea;background:#fff;cursor:pointer;font-size:13px">⬇️ تصدير كل البيانات</button>
       <button onclick="document.getElementById('backupFileInput').click()" title="استرجاع بيانات من ملف نسخة احتياطية" style="padding:8px 10px;border-radius:8px;border:1.5px solid #dfe4ea;background:#fff;cursor:pointer;font-size:13px">⬆️ استيراد البيانات</button>
+      <button id="cloudBtn" onclick="openCloudModal()" title="حفظ البيانات في Google Sheets ومزامنتها بين الأجهزة" style="padding:8px 10px;border-radius:8px;border:1.5px solid #dfe4ea;background:#fff;cursor:pointer;font-size:13px">☁️ ربط بجوجل شيت</button>
       <input type="file" id="backupFileInput" accept="application/json" style="display:none" onchange="importFullBackup(this.files[0])">
     </div>
   </div>
@@ -398,8 +399,10 @@ const LOGO = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAOMAAAEsCAYAAAAxRwSZ
 
 /* ============================= NOTE إصدار البرنامج ============================= */
 // كل ما تضيف مميزة أو تصليحة جديدة، زوّد الرقم هنا وسجّل سطر جديد في CHANGELOG
-const APP_VERSION = '2.0';
+const APP_VERSION = '2.2';
 const CHANGELOG = [
+  { v:'2.2', notes:'ربط البيانات بـ Google Sheets ومزامنتها بين الأجهزة، مع استمرار العمل لو النت قطع.' },
+  { v:'2.1', notes:'تمويل الشركة للمرتبات: تسجيل تحويلات الشركة (تاريخ + مبلغ + ملاحظة)، والمطلوب منها (تلقائي من صافي المرتبات أو يدوي)، وحساب اللي لسه على الشركة والمتبقي معاك بعد الصرف للموظفين، وظاهر في تبويب المرتبات وفي PDF' },
   { v:'2.0', notes:'تحسين وضوح الروستر في البرنامج وفي PDF: كل موظف له درجة مميزة من لون الموقع، وحد غامق عند بداية ونهاية كل فترة مع كلمة بداية/نهاية، واسم الموظف في كل يوم، ومفتاح ألوان تحت الجدول' },
   { v:'1.9', notes:'التنقل بين الشهور جوه ملف الموظف (السابق / التالي) لمراجعة حساب أي شهر وتسجيل سلف وقبض فيه' },
   { v:'1.8', notes:'إزالة عمود أيام إضافية من جدول المرتبات وتصغير الجدول عشان يظهر كله من غير سكرول يمين وشمال' },
@@ -422,6 +425,7 @@ const SITE_KEY = { 'تاج':'taj', 'سراي':'saray' };
 const SITE_COLOR = { taj:'#63E6E6', saray:'#55DD7A', admin:'#F2B84B' };
 const CATEGORY_COLOR = { present:null, leave:'#E8887C', extra:'#E8C374' }; // present uses site color
 let payrollAdj = {};      // { [employeeId]: { rateOverride, additions, deductions, advances } }
+let funding = { expected:null, entries:[] }; // تمويل الشركة للمرتبات للشهر: expected = المطلوب (null = تلقائي من صافي المرتبات)
 let expenses = [];        // [{id, desc, amount, paidById, paidByName, date, reimbursed, note}] مصاريف الشركة للشهر الحالي
 let activeTab = 'employees';
 let siteFilter = 'all';
@@ -469,7 +473,7 @@ function monthLabelAr(monthKey){
 /* ============================= STORAGE ============================= */
 let usingLocalFallback = false;
 
-async function dbGet(key){
+async function localGet(key){
   if(typeof window.storage !== 'undefined'){
     try{
       const r = await window.storage.get(key);
@@ -480,7 +484,7 @@ async function dbGet(key){
   try{ return localStorage.getItem('wecare_'+key); }catch(e){ return null; }
 }
 
-async function dbSet(key, value){
+async function localSet(key, value){
   if(typeof window.storage !== 'undefined'){
     try{
       await window.storage.set(key, value);
@@ -489,6 +493,209 @@ async function dbSet(key, value){
   }
   usingLocalFallback = true;
   try{ localStorage.setItem('wecare_'+key, value); }catch(e){ console.error(e); }
+}
+
+/* ============================= المزامنة مع Google Sheets ============================= */
+// المتصفح بيحتفظ بنسخة محلية (عشان يشتغل لو النت قطع)، والشيت هو المرجع المشترك بين الأجهزة.
+function cRead(name, def){ try{ const v = localStorage.getItem('wcloud_'+name); return v ? JSON.parse(v) : def; }catch(e){ return def; } }
+function cWrite(name, v){ try{ localStorage.setItem('wcloud_'+name, JSON.stringify(v)); }catch(e){ console.error(e); } }
+let cloudCfg = cRead('cfg', null);
+let cloudChain = Promise.resolve();
+let cloudState = '';
+
+// العمليات مع السحابة بتتنفذ واحدة ورا التانية
+function cloudQueue(fn){
+  const p = cloudChain.then(fn);
+  cloudChain = p.catch(()=>{});
+  return p;
+}
+function setCloudState(s){
+  cloudState = s;
+  const b = document.getElementById('cloudBtn');
+  if(b) b.textContent = !cloudCfg ? '☁️ ربط بجوجل شيت' : s==='sync' ? '⏳ بيتزامن...' : s==='error' ? '⚠️ مش متزامن' : '☁️ متزامن';
+  updateStorageBadge();
+}
+async function cloudCall(cfg, body){
+  const ctrl = new AbortController();
+  const t = setTimeout(()=>ctrl.abort(), 30000);
+  try{
+    // من غير headers عشان المتصفح ميعملش preflight (Apps Script مبيردش عليه)
+    const res = await fetch(cfg.url, { method:'POST', body: JSON.stringify({ ...body, password: cfg.password }), signal: ctrl.signal });
+    const json = await res.json();
+    if(!json.ok) throw new Error(json.error || 'خطأ من السيرفر');
+    return json;
+  }finally{ clearTimeout(t); }
+}
+
+async function dbGet(key){ return localGet(key); }
+async function dbSet(key, value){
+  const old = await localGet(key);
+  await localSet(key, value);
+  if(cloudCfg && old !== value){
+    const dirty = cRead('dirty', {});
+    dirty[key] = Date.now() + '_' + Math.random();
+    cWrite('dirty', dirty);
+    cloudSchedulePush();
+  }
+}
+let pushTimer;
+function cloudSchedulePush(){
+  setCloudState('sync');
+  clearTimeout(pushTimer);
+  pushTimer = setTimeout(()=>cloudPush(), 800);
+}
+function keepConflictCopy(key, value){
+  const list = cRead('conflicts', []);
+  list.push({ key, value, at: new Date().toISOString() });
+  cWrite('conflicts', list.slice(-30));
+}
+
+async function cloudPush(){
+  if(!cloudCfg) return;
+  let conflicts = 0;
+  await cloudQueue(async ()=>{
+    const stamps = cRead('dirty', {});
+    const revs = cRead('revs', {});
+    const items = [];
+    for(const key of Object.keys(stamps)){
+      const value = await localGet(key);
+      if(value != null) items.push({ key, value, baseRev: revs[key] || 0 });
+    }
+    if(!items.length){ setCloudState('ok'); return; }
+    setCloudState('sync');
+    const { results } = await cloudCall(cloudCfg, { action:'set', items });
+    const dirty = cRead('dirty', {});
+    for(const r of results){
+      revs[r.key] = r.rev;
+      if(r.ok){
+        if(dirty[r.key] === stamps[r.key]) delete dirty[r.key];
+      }else{
+        const mine = await localGet(r.key);
+        keepConflictCopy(r.key, mine);
+        await localSet(r.key, r.value);
+        delete dirty[r.key];
+        // قائمة نسخ الروستر الافتراضية مش تعديل حقيقي، ملهاش داعي لتنبيه
+        if(!(r.key.startsWith('rosterInstances:') && mine === '[{"id":"default","note":""}]')) conflicts++;
+      }
+    }
+    cWrite('revs', revs); cWrite('dirty', dirty);
+    setCloudState(Object.keys(dirty).length ? 'sync' : 'ok');
+    if(Object.keys(dirty).length) cloudSchedulePush();
+  }).catch(e=>{ console.error(e); setCloudState('error'); });
+  if(conflicts){
+    await refreshView();
+    alert('جهاز تاني عدّل نفس البيانات قبلك، فاتعرضت نسخته. تعديلك الأخير متسجلش — راجعه وسجله تاني.\n(نسخة من تعديلك محفوظة، تقدر تنزلها من زرار السحابة.)');
+  }
+}
+
+async function applyRemote(items){
+  const dirty = cRead('dirty', {});
+  const revs = cRead('revs', {});
+  let changed = false;
+  for(const [key, it] of Object.entries(items)){
+    if(dirty[key]) continue;
+    if(await localGet(key) !== it.value){ await localSet(key, it.value); changed = true; }
+    revs[key] = it.rev;
+  }
+  cWrite('revs', revs);
+  return changed;
+}
+function userIsBusy(){
+  return ['modalOverlay','calcOverlay'].some(id=>document.getElementById(id).style.display==='flex') || !!pendingSelection;
+}
+async function cloudPull(){
+  if(!cloudCfg) return false;
+  return cloudQueue(async ()=>{
+    const { items } = await cloudCall(cloudCfg, { action:'getAll' });
+    // لو المستخدم في نص تعديل منغيرش البيانات من تحت إيده
+    if(userIsBusy()) return false;
+    const changed = await applyRemote(items);
+    setCloudState(Object.keys(cRead('dirty', {})).length ? 'sync' : 'ok');
+    return changed;
+  }).catch(e=>{ console.error(e); setCloudState('error'); return false; });
+}
+async function refreshView(){
+  dismissModal('modalOverlay');
+  await loadAll();
+  renderTab();
+}
+async function cloudSync(){
+  if(!cloudCfg || userIsBusy()) return;
+  await cloudPush();
+  if(await cloudPull()) await refreshView();
+}
+document.addEventListener('visibilitychange', ()=>{ if(!document.hidden) cloudSync(); });
+window.addEventListener('online', ()=>cloudSync());
+setInterval(()=>{ if(!document.hidden) cloudSync(); }, 60000);
+
+function openCloudModal(){
+  const overlay = document.getElementById('modalOverlay');
+  const inp = 'width:100%;box-sizing:border-box;padding:9px 10px;margin:4px 0 12px;border-radius:8px;border:1.5px solid #dfe4ea;font-family:inherit;direction:ltr';
+  const hasConflicts = cRead('conflicts', []).length;
+  overlay.innerHTML = `
+    <div class="modal-box" style="max-width:460px;">
+      <h3>ربط البيانات بجوجل شيت</h3>
+      <label>رابط الـ Web App (بينتهي بـ /exec)</label>
+      <input id="cloudUrl" style="${inp}">
+      <label>كلمة السر (اللي كتبتها في الكود)</label>
+      <input id="cloudPass" type="password" style="${inp}">
+      <div id="cloudMsg" style="font-size:12.5px;min-height:18px;margin-bottom:8px;"></div>
+      ${hasConflicts ? '<button class="btn" onclick="downloadConflicts()">⬇️ تنزيل التعديلات اللي متسجلتش</button>' : ''}
+      <div class="modal-actions">
+        ${cloudCfg ? '<button class="btn" onclick="cloudDisconnect()">فك الربط</button>' : '<span></span>'}
+        <button class="btn btn-primary" id="cloudSave" onclick="cloudConnect()">ربط ومزامنة</button>
+      </div>
+    </div>`;
+  if(cloudCfg){
+    document.getElementById('cloudUrl').value = cloudCfg.url;
+    document.getElementById('cloudPass').value = cloudCfg.password;
+  }
+  overlay.style.display = 'flex';
+}
+async function cloudConnect(){
+  const cfg = { url: document.getElementById('cloudUrl').value.trim(), password: document.getElementById('cloudPass').value };
+  const msg = document.getElementById('cloudMsg');
+  const btn = document.getElementById('cloudSave');
+  if(!/^https?:\/\/.+\/exec$/.test(cfg.url) || !cfg.password){ msg.textContent = 'اكتب الرابط (ينتهي بـ /exec) وكلمة السر.'; return; }
+  btn.disabled = true; msg.textContent = 'بيتصل...';
+  try{
+    await cloudQueue(async ()=>{
+      const { items } = await cloudCall(cfg, { action:'getAll' });
+      const localKeys = await getAllStorageKeys();
+      const localEmp = await localGet('employees');
+      const hasLocal = !!localEmp && localEmp !== '[]';
+      const hasRemote = Object.keys(items).length > 0;
+      if(hasRemote && hasLocal && (!items.employees || items.employees.value !== localEmp)){
+        if(!confirm('الشيت فيه بيانات مختلفة عن الجهاز ده. لو كملت هتتعرض بيانات الشيت، وهتنزل نسخة احتياطية من بيانات الجهاز الأول. تكمل؟')) throw new Error('اتلغى الربط');
+        await exportFullBackup();
+      }
+      const dirty = {};
+      if(!hasRemote || hasLocal) localKeys.filter(k=>!items[k]).forEach(k=> dirty[k] = 'first_'+k);
+      cloudCfg = cfg;
+      cWrite('cfg', cfg); cWrite('dirty', dirty); cWrite('revs', {});
+      await applyRemote(items);
+    });
+    await cloudPush();
+    if(cloudState === 'error') throw new Error('الاتصال نجح بس رفع البيانات فشل، هيتجرب تاني تلقائي');
+    await refreshView();
+    setCloudState('ok');
+  }catch(e){
+    msg.textContent = 'فشل: ' + (e.message || e);
+    btn.disabled = false;
+  }
+}
+function cloudDisconnect(){
+  if(!confirm('فك الربط؟ البيانات هتفضل على الجهاز وفي الشيت.')) return;
+  try{ ['cfg','dirty','revs'].forEach(n=>localStorage.removeItem('wcloud_'+n)); }catch(e){}
+  cloudCfg = null;
+  dismissModal('modalOverlay');
+  setCloudState('');
+}
+function downloadConflicts(){
+  const url = URL.createObjectURL(new Blob([JSON.stringify(cRead('conflicts', []), null, 2)], {type:'application/json'}));
+  const a = document.createElement('a');
+  a.href = url; a.download = 'تعديلات_متسجلتش.json'; a.click();
+  URL.revokeObjectURL(url);
 }
 
 /* ============================= نسخة احتياطية كاملة (تصدير / استيراد) ============================= */
@@ -635,7 +842,11 @@ async function loadMonthData(){
   migratePayrollAdj();
   const ex = await dbGet(expensesKey());
   try{ expenses = ex ? JSON.parse(ex) : []; }catch(e){ expenses = []; }
+  const fu = await dbGet(fundingKey());
+  try{ funding = fu ? JSON.parse(fu) : { expected:null, entries:[] }; }catch(e){ funding = { expected:null, entries:[] }; }
+  if(!Array.isArray(funding.entries)) funding.entries = [];
 }
+function fundingKey(){ return 'funding:'+currentMonth; }
 function expensesKey(){ return 'expenses:'+currentMonth; } // مصاريف الشركة مش مرتبطة بنسخة روستر معينة، بتتسجل للشهر كله
 
 // تحويل صيغة السلف/الإضافات القديمة (رقم واحد) لصيغة قائمة عناصر (مبلغ + تاريخ + ملاحظة)
@@ -670,6 +881,11 @@ async function savePayroll(){
   await dbSet(payrollKey(), JSON.stringify(payrollAdj));
   flagSaved();
 }
+async function saveFunding(){
+  flagSaving();
+  await dbSet(fundingKey(), JSON.stringify(funding));
+  flagSaved();
+}
 async function saveExpenses(){
   flagSaving();
   await dbSet(expensesKey(), JSON.stringify(expenses));
@@ -686,7 +902,9 @@ function flagSaved(){
 function updateStorageBadge(){
   const el = document.getElementById('footerNote');
   if(!el) return;
-  const base = usingLocalFallback
+  const base = cloudCfg
+    ? (cloudState==='error' ? 'مفيش اتصال بالشيت — التعديلات محفوظة على الجهاز وهتترفع لما النت يرجع.' : 'البيانات متزامنة مع Google Sheets.')
+    : usingLocalFallback
     ? 'البيانات محفوظة في متصفح الجهاز ده (افتح نفس الملف من نفس المتصفح والجهاز عشان تلاقيها).'
     : 'البيانات بتتحفظ تلقائي على حسابك — من غير سيرفر ولا إكسل خارجي.';
   el.textContent = base + '  •  الإصدار ' + APP_VERSION;
@@ -1338,10 +1556,70 @@ function downloadRosterPDF(){
 }
 
 /* ============================= RENDER: PAYROLL TAB ============================= */
+function fundingTotals(list){
+  let totalNet=0, totalPaid=0;
+  list.forEach(e=>{ const r=computeRow(e,currentMonth); totalNet+=r.net; totalPaid+=r.paid; });
+  const expected = (funding.expected!=null && funding.expected!=='') ? Number(funding.expected)||0 : totalNet;
+  const received = sumAdjList(funding.entries);
+  return { totalNet, totalPaid, expected, received, stillDue: expected-received, onHand: received-totalPaid, isAuto: !(funding.expected!=null && funding.expected!=='') };
+}
+function fundingPanelHTML(list){
+  const t = fundingTotals(list);
+  const today = new Date().toISOString().slice(0,10);
+  const rows = funding.entries.map((x,i)=>`
+    <div style="display:flex; align-items:center; gap:8px; padding:6px 0; border-bottom:1px solid var(--line); font-size:12.5px;">
+      <span style="color:var(--muted); min-width:84px;">${x.date||'بدون تاريخ'}</span>
+      <span style="font-weight:800; color:var(--navy); font-family:'Cairo',sans-serif; min-width:80px;">${fmtMoney(x.amount)}</span>
+      <span style="flex:1; color:#4B5563;">${x.note?escapeHTML(x.note):'—'}</span>
+      <button class="btn btn-danger btn-sm" onclick="deleteFundingEntry(${i})">×</button>
+    </div>`).join('') || `<div style="color:var(--muted); font-size:12.5px; padding:6px 0;">الشركة لسه مبعتتش حاجة الشهر ده.</div>`;
+  return `
+    <div class="panel" style="margin-bottom:14px;">
+      <div class="panel-head"><h2>💼 تمويل الشركة للمرتبات — ${monthLabelAr(currentMonth)}</h2></div>
+      <div class="summary" style="padding:0 0 12px;">
+        <div class="card"><div class="lbl">المطلوب من الشركة ${t.isAuto?'(تلقائي = صافي المرتبات)':'(محدد يدوي)'}</div><div class="val">${fmtMoney(t.expected)}</div></div>
+        <div class="card accent"><div class="lbl">اللي الشركة بعتته</div><div class="val">${fmtMoney(t.received)}</div></div>
+        <div class="card ${t.stillDue>0?'warn':''}"><div class="lbl">${t.stillDue>=0?'لسه على الشركة':'الشركة بعتت زيادة'}</div><div class="val">${fmtMoney(Math.abs(t.stillDue))}</div></div>
+        <div class="card"><div class="lbl">اتصرف للموظفين</div><div class="val">${fmtMoney(t.totalPaid)}</div></div>
+        <div class="card ${t.onHand<0?'warn':'accent'}"><div class="lbl">${t.onHand>=0?'متبقي معايا من تمويل الشركة':'صرفت من جيبي زيادة'}</div><div class="val">${fmtMoney(Math.abs(t.onHand))}</div></div>
+      </div>
+      <div class="field-row" style="margin-bottom:8px; align-items:center;">
+        <input type="date" id="fuDate" value="${today}" style="max-width:140px;">
+        <input type="number" id="fuAmount" placeholder="المبلغ اللي الشركة بعتته" style="max-width:190px;">
+        <input type="text" id="fuNote" placeholder="ملاحظة (تحويل بنكي / كاش ...)">
+        <button class="btn btn-primary btn-sm" onclick="addFundingEntry()">＋ تسجيل تحويل</button>
+      </div>
+      <div style="max-height:150px; overflow-y:auto; margin-bottom:10px;">${rows}</div>
+      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; font-size:12.5px;">
+        <span>المطلوب من الشركة يدوي:</span>
+        <input type="number" id="fuExpected" value="${t.isAuto?'':funding.expected}" placeholder="${Math.round(t.totalNet)}" style="width:130px; padding:6px 8px; border:1px solid var(--line); border-radius:6px;" onchange="setFundingExpected(this.value)">
+        <span style="color:var(--muted);">سيبها فاضية والبرنامج يحسبها من صافي المرتبات</span>
+      </div>
+    </div>`;
+}
+async function addFundingEntry(){
+  const amount = Number(document.getElementById('fuAmount').value)||0;
+  if(amount<=0){ alert('اكتب المبلغ اللي الشركة بعتته.'); return; }
+  funding.entries.push({ id: genAdjId(), amount, date: document.getElementById('fuDate').value || new Date().toISOString().slice(0,10), note: document.getElementById('fuNote').value.trim() });
+  await saveFunding();
+  renderPayrollTab();
+}
+async function deleteFundingEntry(i){
+  if(!confirm('حذف التحويل ده؟')) return;
+  funding.entries.splice(i,1);
+  await saveFunding();
+  renderPayrollTab();
+}
+async function setFundingExpected(v){
+  funding.expected = (v===''||v==null) ? null : Number(v)||0;
+  await saveFunding();
+  renderPayrollTab();
+}
+
 function renderPayrollTab(){
   const list = payrollEligibleEmployees();
   if(!list.length){
-    document.getElementById('tabContent').innerHTML = `<div class="panel"><div class="empty-state"><b>مفيش موظفين متسجل ليهم أيام في الروستر الشهر ده</b>سجّل حضور الموظفين من تبويب "الروستر" الأول عشان يظهروا هنا في المرتبات.</div></div>`;
+    document.getElementById('tabContent').innerHTML = fundingPanelHTML(list) + `<div class="panel"><div class="empty-state"><b>مفيش موظفين متسجل ليهم أيام في الروستر الشهر ده</b>سجّل حضور الموظفين من تبويب "الروستر" الأول عشان يظهروا هنا في المرتبات.</div></div>`;
     return;
   }
 
@@ -1366,7 +1644,7 @@ function renderPayrollTab(){
     `;
   }).join('');
 
-  document.getElementById('tabContent').innerHTML = `
+  document.getElementById('tabContent').innerHTML = fundingPanelHTML(list) + `
     <div class="panel">
       <div class="panel-head">
         <h2>مرتبات ${monthLabelAr(currentMonth)}</h2>
@@ -1758,6 +2036,11 @@ function buildPrintHTML(){
       <div><b>إجمالي المقبوض:</b> ${fmtMoney(totalPaid)}</div>
       <div><b>إجمالي المتبقي:</b> ${fmtMoney(totalNet-totalPaid)}</div>
     </div>
+    ${(()=>{ const t=fundingTotals(list); return `<div class="p-summary" style="margin-top:8px;">
+      <div><b>المطلوب من الشركة:</b> ${fmtMoney(t.expected)}</div>
+      <div><b>اللي الشركة بعتته:</b> ${fmtMoney(t.received)}</div>
+      <div><b>${t.stillDue>=0?'لسه على الشركة':'زيادة من الشركة'}:</b> ${fmtMoney(Math.abs(t.stillDue))}</div>
+    </div>`; })()}
     <div class="p-footer">
       <div>Payroll and Roster System</div>
       <div class="tag">WeCare Company</div>
@@ -2134,6 +2417,8 @@ document.addEventListener('keydown', e=>{
   document.getElementById('monthLabel').textContent = monthLabelAr(currentMonth);
   const verEl = document.getElementById('appVersion');
   if(verEl){ verEl.textContent = 'v' + APP_VERSION; verEl.style.cursor = 'pointer'; verEl.title = 'دوس عشان تشوف سجل التحديثات'; verEl.onclick = showChangelog; }
+  setCloudState(cloudCfg ? 'sync' : '');
+  if(cloudCfg){ await cloudPush(); await cloudPull(); }
   await loadAll();
   renderTab();
 })();
