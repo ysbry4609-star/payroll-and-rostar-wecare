@@ -399,8 +399,9 @@ const LOGO = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAOMAAAEsCAYAAAAxRwSZ
 
 /* ============================= NOTE إصدار البرنامج ============================= */
 // كل ما تضيف مميزة أو تصليحة جديدة، زوّد الرقم هنا وسجّل سطر جديد في CHANGELOG
-const APP_VERSION = '2.2';
+const APP_VERSION = '2.3';
 const CHANGELOG = [
+  { v:'2.3', notes:'الموظفين الأكثر فتحاً لملفاتهم بيظهروا في الأول، وسجل مواقف وملاحظات بالتاريخ في ملف كل موظف.' },
   { v:'2.2', notes:'ربط البيانات بـ Google Sheets ومزامنتها بين الأجهزة، مع استمرار العمل لو النت قطع.' },
   { v:'2.1', notes:'تمويل الشركة للمرتبات: تسجيل تحويلات الشركة (تاريخ + مبلغ + ملاحظة)، والمطلوب منها (تلقائي من صافي المرتبات أو يدوي)، وحساب اللي لسه على الشركة والمتبقي معاك بعد الصرف للموظفين، وظاهر في تبويب المرتبات وفي PDF' },
   { v:'2.0', notes:'تحسين وضوح الروستر في البرنامج وفي PDF: كل موظف له درجة مميزة من لون الموقع، وحد غامق عند بداية ونهاية كل فترة مع كلمة بداية/نهاية، واسم الموظف في كل يوم، ومفتاح ألوان تحت الجدول' },
@@ -949,6 +950,19 @@ function filteredEmployees(){
   return siteFilter==='all' ? employees : employees.filter(e=>e.site===siteFilter);
 }
 
+/* ===== الأكثر فتحاً في الأول (العدّاد خاص بكل جهاز) ===== */
+function openCounts(){ try{ return JSON.parse(localStorage.getItem('wcloud_opens')) || {}; }catch(e){ return {}; } }
+function countOpen(empId){
+  const c = openCounts();
+  c[empId] = (c[empId]||0) + 1;
+  try{ localStorage.setItem('wcloud_opens', JSON.stringify(c)); }catch(e){}
+}
+function byMostOpened(list){
+  const c = openCounts();
+  return [...list].sort((a,b)=>(c[b.id]||0) - (c[a.id]||0));
+}
+let empFileOpen = false;
+
 function payrollEligibleEmployees(){
   return filteredEmployees().filter(e=>{
     const r = computeRow(e, currentMonth);
@@ -997,7 +1011,7 @@ function renderSummary(){
 
 /* ============================= RENDER: EMPLOYEES TAB ============================= */
 function renderEmployeesTab(){
-  const list = filteredEmployees();
+  const list = byMostOpened(filteredEmployees());
   const rows = list.map(e=>`
     <tr>
       <td class="name-cell">${escapeHTML(e.name)}</td>
@@ -1614,7 +1628,7 @@ async function setFundingExpected(v){
 }
 
 function renderPayrollTab(){
-  const list = payrollEligibleEmployees();
+  const list = byMostOpened(payrollEligibleEmployees());
   if(!list.length){
     document.getElementById('tabContent').innerHTML = fundingPanelHTML(list) + `<div class="panel"><div class="empty-state"><b>مفيش موظفين متسجل ليهم أيام في الروستر الشهر ده</b>سجّل حضور الموظفين من تبويب "الروستر" الأول عشان يظهروا هنا في المرتبات.</div></div>`;
     return;
@@ -1774,6 +1788,8 @@ async function confirmAdjModal(){
 function openEmployeeFile(empId){
   const emp = employees.find(e=>e.id===empId);
   if(!emp) return;
+  countOpen(empId);
+  empFileOpen = true;
   renderEmployeeFile(empId);
   document.getElementById('modalOverlay').style.display = 'flex';
 }
@@ -1861,12 +1877,48 @@ function renderEmployeeFile(empId){
         <div style="margin-top:8px; max-height:120px; overflow-y:auto;">${payRows}</div>
       </div>
 
+      ${journalHTML(emp)}
+
       <div class="modal-actions">
         <button class="btn btn-ghost" onclick="editEmployee('${empId}')">تعديل بيانات الموظف</button>
-        <button class="btn btn-primary" onclick="document.getElementById('modalOverlay').style.display='none';">تم</button>
+        <button class="btn btn-primary" onclick="dismissModal('modalOverlay')">تم</button>
       </div>
     </div>
   `;
+}
+
+/* ===== سجل المواقف والملاحظات (منفصل عن المرتب) ===== */
+function journalHTML(emp){
+  const rows = (emp.journal||[]).slice().sort((a,b)=>b.date.localeCompare(a.date)).map(n=>`
+    <div style="display:flex; gap:8px; align-items:flex-start; padding:6px 0; border-bottom:1px solid var(--line); font-size:12.5px;">
+      <span style="color:var(--muted); min-width:84px;">${escapeHTML(n.date)}</span>
+      <span style="flex:1; white-space:pre-wrap; line-height:1.7;">${escapeHTML(n.text)}</span>
+      <button class="btn btn-danger btn-sm" onclick="deleteJournal('${emp.id}','${n.id}')">×</button>
+    </div>`).join('') || '<div style="color:var(--muted); font-size:12.5px; padding:6px 0;">مفيش مواقف متسجلة.</div>';
+  return `
+      <div style="border:1px solid var(--line); border-radius:10px; padding:12px; margin-bottom:14px;">
+        <div style="font-weight:800; font-family:'Cairo',sans-serif; color:var(--navy); font-size:13.5px; margin-bottom:8px;">📝 مواقف وملاحظات (بعيد عن المرتب)</div>
+        <input type="date" id="jDate" value="${new Date().toISOString().slice(0,10)}" style="margin-bottom:6px;">
+        <textarea id="jText" rows="3" placeholder="اكتب الموقف هنا..." style="width:100%; box-sizing:border-box; padding:8px; border-radius:8px; border:1.5px solid #dfe4ea; font-family:inherit; font-size:13px;"></textarea>
+        <button class="btn btn-primary btn-sm" onclick="addJournal('${emp.id}')">حفظ الملاحظة</button>
+        <div style="margin-top:8px; max-height:180px; overflow-y:auto;">${rows}</div>
+      </div>`;
+}
+async function addJournal(empId){
+  const emp = employees.find(e=>e.id===empId);
+  const text = document.getElementById('jText').value.trim();
+  if(!emp || !text){ alert('اكتب الملاحظة الأول.'); return; }
+  const date = document.getElementById('jDate').value || new Date().toISOString().slice(0,10);
+  (emp.journal = emp.journal || []).push({ id: genAdjId(), date, text });
+  await saveEmployees();
+  renderEmployeeFile(empId);
+}
+async function deleteJournal(empId, noteId){
+  const emp = employees.find(e=>e.id===empId);
+  if(!emp || !confirm('تمسح الملاحظة دي؟')) return;
+  emp.journal = (emp.journal||[]).filter(n=>n.id!==noteId);
+  await saveEmployees();
+  renderEmployeeFile(empId);
 }
 
 async function shiftEmpFileMonth(empId, delta){
@@ -2387,6 +2439,7 @@ function dismissModal(overlayId){
   if(!ov || ov.style.display==='none') return;
   ov.style.display = 'none';
   if(overlayId==='modalOverlay'){
+    if(empFileOpen){ empFileOpen = false; renderTab(); }
     adjModalCtx = null;
     if(pendingSelection){ pendingSelection = null; if(activeTab==='roster') renderRosterTab(); }
   }
