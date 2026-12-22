@@ -520,7 +520,7 @@ async function cloudCall(cfg, body){
   const t = setTimeout(()=>ctrl.abort(), 30000);
   try{
     // من غير headers عشان المتصفح ميعملش preflight (Apps Script مبيردش عليه)
-    const res = await fetch(cfg.url, { method:'POST', body: JSON.stringify({ ...body, password: cfg.password }), signal: ctrl.signal });
+    const res = await fetch(cfg.url, { method:'POST', body: JSON.stringify(body), signal: ctrl.signal });
     const json = await res.json();
     if(!json.ok) throw new Error(json.error || 'خطأ من السيرفر');
     return json;
@@ -637,8 +637,6 @@ function openCloudModal(){
       <h3>ربط البيانات بجوجل شيت</h3>
       <label>رابط الـ Web App (بينتهي بـ /exec)</label>
       <input id="cloudUrl" style="${inp}">
-      <label>كلمة السر (اللي كتبتها في الكود)</label>
-      <input id="cloudPass" type="password" style="${inp}">
       <div id="cloudMsg" style="font-size:12.5px;min-height:18px;margin-bottom:8px;"></div>
       ${hasConflicts ? '<button class="btn" onclick="downloadConflicts()">⬇️ تنزيل التعديلات اللي متسجلتش</button>' : ''}
       <div class="modal-actions">
@@ -648,15 +646,14 @@ function openCloudModal(){
     </div>`;
   if(cloudCfg){
     document.getElementById('cloudUrl').value = cloudCfg.url;
-    document.getElementById('cloudPass').value = cloudCfg.password;
   }
   overlay.style.display = 'flex';
 }
 async function cloudConnect(){
-  const cfg = { url: document.getElementById('cloudUrl').value.trim(), password: document.getElementById('cloudPass').value };
+  const cfg = { url: document.getElementById('cloudUrl').value.trim() };
   const msg = document.getElementById('cloudMsg');
   const btn = document.getElementById('cloudSave');
-  if(!/^https?:\/\/.+\/exec$/.test(cfg.url) || !cfg.password){ msg.textContent = 'اكتب الرابط (ينتهي بـ /exec) وكلمة السر.'; return; }
+  if(!/^https?:\/\/.+\/exec$/.test(cfg.url))  { msg.textContent = 'اكتب الرابط (ينتهي بـ /exec).'; return; }
   btn.disabled = true; msg.textContent = 'بيتصل...';
   try{
     await cloudQueue(async ()=>{
